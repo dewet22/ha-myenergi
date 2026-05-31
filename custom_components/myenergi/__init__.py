@@ -85,6 +85,7 @@ class MyenergiDataUpdateCoordinator(DataUpdateCoordinator):
         """Initialize."""
         self.client = client
         self.platforms = []
+        self._last_history_hour = None  # local-time hour of last history refresh
 
         scan_interval = timedelta(
             seconds=entry.options.get(
@@ -97,21 +98,34 @@ class MyenergiDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self):
         """Update data via library."""
-        today = dt_util.now()
-        today = today.replace(hour=0, minute=0, second=0, microsecond=0)
-        utc_today = dt_util.as_utc(today)
-        _LOGGER.debug(
-            f"Refresh history local start of day in UTC {utc_today} {utc_today.tzinfo}"
+        now = dt_util.now()
+        utc_today = dt_util.as_utc(
+            now.replace(hour=0, minute=0, second=0, microsecond=0)
         )
         try:
             await self.hass.async_add_executor_job(
                 self.client._connection.checkAndUpdateToken
             )
             await self.client.refresh()
-            await self.client.refresh_history(utc_today, 24, "hour")
+            # History (today's hourly kWh totals) only changes at hourly
+            # granularity. Refresh it at most once per local-time hour rather
+            # than on every poll, so a fast scan_interval doesn't hammer the
+            # myenergi cloud relay with redundant 24-point history fetches.
+            # The hour comparison also re-fetches at the midnight rollover
+            # (23 -> 0), which picks up the new day's utc_today.
+            if self._last_history_hour != now.hour:
+                _LOGGER.debug(
+                    "Refresh history local start of day in UTC %s %s",
+                    utc_today,
+                    utc_today.tzinfo,
+                )
+                await self.client.refresh_history(utc_today, 24, "hour")
+                self._last_history_hour = now.hour
         except Exception as exception:
-            _LOGGER.debug(exception)
-            raise UpdateFailed() from exception
+            # Preserve the failure message: upstream logged only at DEBUG and
+            # raised a bare UpdateFailed(), making cloud-side throttling /
+            # auth failures invisible in the HA log.
+            raise UpdateFailed(f"myenergi update failed: {exception}") from exception
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
